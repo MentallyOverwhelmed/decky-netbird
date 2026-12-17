@@ -2,6 +2,7 @@ import asyncio
 import getpass
 import json
 import os
+import shutil
 import socket
 from datetime import datetime, timezone
 import decky
@@ -10,6 +11,28 @@ DEFAULT_MGMT_URL = "https://api.netbird.io:443"
 SOCKET_PATH = "/var/run/netbird-http.sock"
 RPC_BASE = "/daemon.DaemonService"
 SOCKET_MISSING_MSG = "NetBird JSON socket not found. Requires NetBird v0.75+ with the JSON socket enabled (re-run netbird.sh)."
+UI_BIN_PATHS = ("/opt/netbird/bin/netbird-ui", "/usr/bin/netbird-ui", "/usr/local/bin/netbird-ui")
+LOG_LEVELS = ("PANIC", "FATAL", "ERROR", "WARN", "INFO", "DEBUG", "TRACE")
+
+
+def _get_any(data, *names, default=None):
+    """Read a field that the JSON gateway may expose as camelCase or proto name."""
+    if isinstance(data, dict):
+        for name in names:
+            if name in data and data[name] is not None:
+                return data[name]
+    return default
+
+
+def _as_bool(value):
+    return bool(value) if value is not None else False
+
+
+def _as_int(value, default=0):
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return default
 
 
 class DaemonClient:
@@ -347,20 +370,129 @@ class Plugin:
         return "disconnected"
 
     @staticmethod
+    def _normalize_event(event):
+        severity = _get_any(event, "severity", default="INFO")
+        if isinstance(severity, int):
+            severity = ("INFO", "WARNING", "ERROR", "CRITICAL")[severity] if 0 <= severity <= 3 else "INFO"
+        category = _get_any(event, "category", default="SYSTEM")
+        if isinstance(category, int):
+            categories = ("NETWORK", "DNS", "AUTHENTICATION", "CONNECTIVITY", "SYSTEM", "APPROVAL")
+            category = categories[category] if 0 <= category < len(categories) else "SYSTEM"
+        return {
+            "id": _get_any(event, "id", default=""),
+            "severity": severity,
+            "category": category,
+            "message": _get_any(event, "message", default=""),
+            "user_message": _get_any(event, "userMessage", "user_message", default=""),
+            "timestamp": _get_any(event, "timestamp", default=""),
+            "metadata": _get_any(event, "metadata", default={}) or {},
+        }
+
+    @staticmethod
+    def _parse_service_state(state):
+        return {
+            "url": _get_any(state, "URL", "url", default=""),
+            "connected": _as_bool(_get_any(state, "connected", default=False)),
+            "error": _get_any(state, "error", default=""),
+        }
+
+    @staticmethod
+    def _parse_local_peer(local):
+        return {
+            "ip": _get_any(local, "IP", "ip", default=""),
+            "ipv6": _get_any(local, "ipv6", "IPv6", default=""),
+            "public_key": _get_any(local, "pubKey", "publicKey", default=""),
+            "fqdn": _get_any(local, "fqdn", default=""),
+            "kernel_interface": _as_bool(_get_any(local, "kernelInterface", "kernel_interface", default=False)),
+            "rosenpass_enabled": _as_bool(_get_any(local, "rosenpassEnabled", "rosenpass_enabled", default=False)),
+            "rosenpass_permissive": _as_bool(_get_any(local, "rosenpassPermissive", "rosenpass_permissive", default=False)),
+            "mlkem_enabled": _as_bool(_get_any(local, "mlkemEnabled", "mlkem_enabled", default=False)),
+            "mlkem_strict": _as_bool(_get_any(local, "mlkemStrict", "mlkem_strict", default=False)),
+            "networks": _get_any(local, "networks", default=[]) or [],
+            "wg_port": _as_int(_get_any(local, "wgPort", "wg_port", default=0)),
+        }
+
+    @staticmethod
+    def _parse_ssh_server(ssh):
+        sessions = []
+        for session in _get_any(ssh, "sessions", default=[]) or []:
+            sessions.append({
+                "username": _get_any(session, "username", default=""),
+                "remote_address": _get_any(session, "remoteAddress", "remote_address", default=""),
+                "command": _get_any(session, "command", default=""),
+                "jwt_username": _get_any(session, "jwtUsername", "jwt_username", default=""),
+                "port_forwards": _get_any(session, "portForwards", "port_forwards", default=[]) or [],
+            })
+        return {
+            "enabled": _as_bool(_get_any(ssh, "enabled", default=False)),
+            "sessions": sessions,
+        }
+
+    @staticmethod
+    def _parse_vnc_server(vnc):
+        sessions = []
+        for session in _get_any(vnc, "sessions", default=[]) or []:
+            sessions.append({
+                "remote_address": _get_any(session, "remoteAddress", "remote_address", default=""),
+                "mode": _get_any(session, "mode", default=""),
+                "username": _get_any(session, "username", default=""),
+                "user_id": _get_any(session, "userID", "userId", "user_id", default=""),
+                "initiator": _get_any(session, "initiator", default=""),
+            })
+        return {
+            "enabled": _as_bool(_get_any(vnc, "enabled", default=False)),
+            "sessions": sessions,
+        }
+
+    @staticmethod
+    def _parse_relays(relays):
+        parsed = []
+        for relay in relays or []:
+            parsed.append({
+                "uri": _get_any(relay, "URI", "uri", default=""),
+                "available": _as_bool(_get_any(relay, "available", default=False)),
+                "error": _get_any(relay, "error", default=""),
+                "transport": _get_any(relay, "transport", default=""),
+            })
+        return parsed
+
+    @staticmethod
+    def _parse_dns_servers(servers):
+        parsed = []
+        for dns in servers or []:
+            parsed.append({
+                "servers": _get_any(dns, "servers", default=[]) or [],
+                "domains": _get_any(dns, "domains", default=[]) or [],
+                "enabled": _as_bool(_get_any(dns, "enabled", default=False)),
+                "error": _get_any(dns, "error", default=""),
+            })
+        return parsed
+
+    @staticmethod
     def _parse_snapshot(data):
         full = data.get("fullStatus") or {}
         local = full.get("localPeerState") or {}
         peers = full.get("peers") or []
         connected_peers = sum(1 for p in peers if Plugin._peer_status(p) == "connected")
+        events = _get_any(full, "events", default=[]) or []
         return {
             "connected": data.get("status") == "Connected",
             "daemon_status": data.get("status", "Unknown"),
-            "netbird_ip": local.get("IP") or local.get("ip") or "",
+            "netbird_ip": _get_any(local, "IP", "ip", default=""),
             "peers": {"total": len(peers), "connected": connected_peers, "details": peers},
             "status": {"raw": json.dumps(data), "error": ""},
             "version": data.get("daemonVersion") or "Unknown",
-            "networks_revision": full.get("networksRevision", 0),
-            "session_expires_at": data.get("sessionExpiresAt") or "",
+            "networks_revision": _get_any(full, "networksRevision", "networks_revision", default=0),
+            "session_expires_at": _get_any(data, "sessionExpiresAt", "session_expires_at", default=""),
+            "management_state": Plugin._parse_service_state(_get_any(full, "managementState", "management_state", default={})),
+            "signal_state": Plugin._parse_service_state(_get_any(full, "signalState", "signal_state", default={})),
+            "relays": Plugin._parse_relays(_get_any(full, "relays", default=[])),
+            "dns_servers": Plugin._parse_dns_servers(_get_any(full, "dns_servers", "dnsServers", default=[])),
+            "local_peer": Plugin._parse_local_peer(local),
+            "lazy_connection_enabled": _as_bool(_get_any(full, "lazyConnectionEnabled", "lazy_connection_enabled", default=False)),
+            "ssh_server_state": Plugin._parse_ssh_server(_get_any(full, "sshServerState", "ssh_server_state", default={})),
+            "vnc_server_state": Plugin._parse_vnc_server(_get_any(full, "vncServerState", "vnc_server_state", default={})),
+            "events": [Plugin._normalize_event(event) for event in events[-25:]],
         }
 
     async def _status_stream_loop(self):
@@ -388,6 +520,20 @@ class Plugin:
                 "status": {"raw": "", "error": self._cache_error},
                 "version": "Unknown",
                 "session_expires_at": "",
+                "management_state": {"url": "", "connected": False, "error": ""},
+                "signal_state": {"url": "", "connected": False, "error": ""},
+                "relays": [],
+                "dns_servers": [],
+                "local_peer": {
+                    "ip": "", "ipv6": "", "public_key": "", "fqdn": "",
+                    "kernel_interface": False, "rosenpass_enabled": False,
+                    "rosenpass_permissive": False, "mlkem_enabled": False,
+                    "mlkem_strict": False, "networks": [], "wg_port": 0,
+                },
+                "lazy_connection_enabled": False,
+                "ssh_server_state": {"enabled": False, "sessions": []},
+                "vnc_server_state": {"enabled": False, "sessions": []},
+                "events": [],
             }
         return self._cache
 
@@ -403,12 +549,22 @@ class Plugin:
                 return url
         return None
 
+    @staticmethod
+    def _gui_path():
+        for path in UI_BIN_PATHS:
+            if os.access(path, os.X_OK):
+                return path
+        return shutil.which("netbird-ui") or ""
+
     async def get_system_info(self):
         decky.logger.info("=== get_system_info ===")
         info = self._status_info()
+        gui_path = self._gui_path()
         return {
             "netbird_installed": info["daemon_status"] != "Unavailable",
             "connected": info["connected"],
+            "gui_installed": bool(gui_path),
+            "gui_path": gui_path,
         }
 
     async def get_status(self):
@@ -424,13 +580,20 @@ class Plugin:
             return []
         peers = []
         for peer in self._cache["peers"]["details"]:
-            latency = peer.get("latency") or ""
+            latency = _get_any(peer, "latency", default="")
             peers.append({
-                "ip": peer.get("IP") or peer.get("ip") or "",
-                "fqdn": peer.get("fqdn", ""),
+                "ip": _get_any(peer, "IP", "ip", default=""),
+                "ipv6": _get_any(peer, "ipv6", "IPv6", default=""),
+                "fqdn": _get_any(peer, "fqdn", default=""),
                 "status": self._peer_status(peer),
-                "latency": str(latency),
-                "connection_type": "Relayed" if peer.get("relayed") else "P2P",
+                "latency": str(latency or ""),
+                "connection_type": "Relayed" if _get_any(peer, "relayed", default=False) else "P2P",
+                "bytes_rx": _as_int(_get_any(peer, "bytesRx", "bytes_rx", default=0)),
+                "bytes_tx": _as_int(_get_any(peer, "bytesTx", "bytes_tx", default=0)),
+                "relay_address": _get_any(peer, "relayAddress", "relay_address", default=""),
+                "networks": _get_any(peer, "networks", default=[]) or [],
+                "rosenpass_enabled": _as_bool(_get_any(peer, "rosenpassEnabled", "rosenpass_enabled", default=False)),
+                "last_handshake": _get_any(peer, "lastWireguardHandshake", "last_wireguard_handshake", default=""),
             })
         return peers
 
@@ -446,10 +609,20 @@ class Plugin:
             return []
         networks = []
         for route in (r["data"] or {}).get("routes", []):
+            network_range = _get_any(route, "range", default="")
+            resolved = []
+            for ips in (_get_any(route, "resolvedIPs", "resolvedIps", "resolved_ips", default={}) or {}).values():
+                if isinstance(ips, dict):
+                    resolved.extend(_get_any(ips, "ips", default=[]) or [])
+                elif isinstance(ips, list):
+                    resolved.extend(ips)
             networks.append({
-                "name": route.get("ID", ""),
-                "network": route.get("range", ""),
-                "status": "Connected" if route.get("selected") else "Disconnected",
+                "name": _get_any(route, "ID", "id", default=""),
+                "network": network_range,
+                "status": "Connected" if _get_any(route, "selected", default=False) else "Disconnected",
+                "domains": _get_any(route, "domains", default=[]) or [],
+                "resolved_ips": resolved,
+                "is_exit_node": "0.0.0.0/0" in network_range or "::/0" in network_range,
             })
         self._networks_cache = networks
         self._networks_revision = revision
@@ -471,13 +644,24 @@ class Plugin:
             return {"success": True, "stdout": ok_msg, "stderr": ""}
         return {"success": False, "stdout": "", "stderr": r["error"]}
 
-    async def expose_port(self, port, protocol="tcp", password="", name_prefix=""):
-        decky.logger.info(f"=== expose_port: {port}/{protocol} ===")
+    async def expose_port(self, port, protocol="tcp", password="", name_prefix="", pin="", domain="", listen_port=0, user_groups=""):
+        decky.logger.info(f"=== expose_port: {port}/{protocol} domain={domain or '-'} listen={listen_port or '-'} ===")
         req = {"port": int(port), "protocol": f"EXPOSE_{protocol.upper()}"}
         if password:
             req["password"] = password
+        if pin:
+            req["pin"] = pin
+        if domain:
+            req["domain"] = domain
         if name_prefix:
             req["namePrefix"] = name_prefix
+        if listen_port:
+            req["listenPort"] = int(listen_port)
+        if user_groups:
+            groups = user_groups if isinstance(user_groups, list) else [g.strip() for g in str(user_groups).split(",")]
+            groups = [g for g in groups if g]
+            if groups:
+                req["userGroups"] = groups
         fut = asyncio.get_running_loop().create_future()
 
         async def _run():
@@ -501,7 +685,7 @@ class Plugin:
             return {"success": False, "stdout": "", "stderr": "Timed out waiting for expose confirmation"}
         except Exception as e:
             return {"success": False, "stdout": "", "stderr": str(e)}
-        url = ready.get("serviceUrl") or ready.get("serviceName") or "ready"
+        url = _get_any(ready, "serviceUrl", "service_url", "serviceName", "service_name", default="ready")
         return {"success": True, "stdout": f"Exposing {protocol}/{port} — {url}", "stderr": ""}
 
     @staticmethod
@@ -668,8 +852,26 @@ class Plugin:
         "managementUrl", "interfaceName", "wireguardPort", "mtu", "disableAutoConnect",
         "rosenpassEnabled", "rosenpassPermissive",
         "disableClientRoutes", "disableServerRoutes", "disableDns", "blockLanAccess",
-        "disableNotifications", "blockInbound", "disableIpv6",
+        "disableNotifications", "blockInbound", "disableIpv6", "disableFirewall",
+        "lazyConnectionEnabled", "networkMonitor", "enableLocalMetrics", "localMetricsAddress",
+        "remoteJobsAllowed", "serverSSHAllowed", "enableSSHRoot", "enableSSHSFTP",
+        "enableSSHLocalPortForwarding", "enableSSHRemotePortForwarding", "disableSSHAuth",
+        "sshJWTCacheTTL", "serverVNCAllowed", "disableVNCApproval", "forceRelay",
+        "pqMlkemEnabled", "pqMlkemStrict",
     })
+
+    @staticmethod
+    def _normalize_config(config):
+        if not isinstance(config, dict):
+            return {}
+        normalized = {}
+        for key, value in config.items():
+            parts = key.split("_")
+            if len(parts) == 1:
+                normalized[key] = value
+            else:
+                normalized[parts[0] + "".join(part[:1].upper() + part[1:] for part in parts[1:])] = value
+        return normalized
 
     async def get_settings(self):
         decky.logger.info("=== get_settings ===")
@@ -683,10 +885,47 @@ class Plugin:
         if not prof and not error:
             error = "Log in first to manage settings"
         return {
-            "config": cfg_r["data"] if cfg_r["success"] else {},
+            "config": self._normalize_config(cfg_r["data"]) if cfg_r["success"] else {},
             "features": feat_r["data"] if feat_r["success"] else {},
             "error": error,
         }
+
+    async def get_events(self):
+        decky.logger.info("=== get_events ===")
+        r = await self._daemon.call("GetEvents", {}, timeout=15)
+        if not r["success"]:
+            return self._cache.get("events", []) if self._cache else []
+        events = _get_any(r["data"], "events", default=[]) or []
+        return [self._normalize_event(event) for event in events[-100:]]
+
+    async def get_log_level(self):
+        decky.logger.info("=== get_log_level ===")
+        r = await self._daemon.call("GetLogLevel", {}, timeout=10)
+        if not r["success"]:
+            return {"level": "", "error": r["error"]}
+        level = _get_any(r["data"], "level", default="")
+        if isinstance(level, int):
+            level = LOG_LEVELS[level - 1] if 1 <= level <= len(LOG_LEVELS) else "UNKNOWN"
+        return {"level": str(level), "error": ""}
+
+    async def set_log_level(self, level):
+        decky.logger.info(f"=== set_log_level: {level} ===")
+        normalized = str(level or "").upper()
+        if normalized not in LOG_LEVELS:
+            return {"success": False, "stdout": "", "stderr": f"Unsupported log level: {level}"}
+        r = await self._daemon.call("SetLogLevel", {"level": normalized}, timeout=10)
+        return self._result(r, f"Log level set to {normalized}")
+
+    async def create_debug_bundle(self, anonymize=True, system_info=True):
+        decky.logger.info(f"=== create_debug_bundle (anonymize={anonymize}) ===")
+        req = {"anonymize": bool(anonymize), "systemInfo": bool(system_info)}
+        if anonymize:
+            req["anonymizeLevel"] = "default"
+        r = await self._daemon.call("DebugBundle", req, timeout=180)
+        if not r["success"]:
+            return {"success": False, "stdout": "", "stderr": r["error"]}
+        path = _get_any(r["data"], "path", default="")
+        return {"success": True, "stdout": path or "Debug bundle created", "stderr": ""}
 
     async def set_settings(self, updates):
         decky.logger.info(f"=== set_settings: {updates} ===")
@@ -723,6 +962,11 @@ class Plugin:
             timeout=340,
         )
         return self._result(r, "Session renewed")
+
+    async def dismiss_session_warning(self):
+        decky.logger.info("=== dismiss_session_warning ===")
+        r = await self._daemon.call("DismissSessionWarning", {}, timeout=10)
+        return self._result(r, "Session warning dismissed")
 
     async def set_management_url(self, url):
         decky.logger.info(f"=== set_management_url: {url} ===")
